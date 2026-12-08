@@ -10,7 +10,7 @@ function matchRow(m) {
   const favLabel = p.favourite.side === "draw"
     ? `Draw is most likely · ${pct(p.favourite.prob)}`
     : `${esc(p.favourite.name)} favourites · ${pct(p.favourite.prob)}`;
-  return `<a class="match" href="/match.html?id=${encodeURIComponent(m.id)}&date=${encodeURIComponent(m.date)}">
+  return `<a class="match" href="match.html?id=${encodeURIComponent(m.id)}&date=${encodeURIComponent(m.date)}">
     <div class="match-top">
       <div class="team"><img src="${esc(m.home.avatar)}" alt="" loading="lazy" onerror="this.style.visibility='hidden'"><span class="name">${esc(m.home.name)}</span></div>
       <span class="vs">VS</span>
@@ -32,7 +32,7 @@ function matchRow(m) {
 async function load() {
   const box = $("#fixtures");
   try {
-    const r = await fetch("/api/fixtures");
+    const r = await fetch("api/fixtures");
     const j = await r.json();
     if (!r.ok || !j.ok) throw new Error(j.message || "failed");
     let html = "";
@@ -51,7 +51,7 @@ async function load() {
       ? html
       : `<div class="state">No upcoming matches in our six leagues in the next three days.<br>Check back soon — the list refreshes as fixtures are announced.</div>`;
   } catch (e) {
-    box.innerHTML = `<div class="state">Predictions could not load right now.<br><a href="/" style="color:#ff6b6f;font-weight:700">Try again</a></div>`;
+    box.innerHTML = `<div class="state">Predictions could not load right now.<br><a href="./" style="color:#ff6b6f;font-weight:700">Try again</a></div>`;
   }
 }
 load();

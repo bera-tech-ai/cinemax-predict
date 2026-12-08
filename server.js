@@ -393,7 +393,9 @@ function sendJson(res, status, obj) {
 }
 function handler(req, res) {
   const raw = req.url || "/";
-  const p = decodeURIComponent(raw.split("?")[0]);
+  let p = decodeURIComponent(raw.split("?")[0]);
+  const prefix = p.match(/^\/web\/[^/]+(\/.*)?$/); // BeraHost serves under /web/<slug>
+  if (prefix) p = prefix[1] || "/";
   const q = new URL(raw, "http://x").searchParams;
   const guard = (fn) => fn().catch((e) => {
     console.error("predict api error:", e.message);

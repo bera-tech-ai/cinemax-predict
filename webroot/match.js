@@ -36,7 +36,7 @@ async function load() {
   const box = $("#card");
   const q = new URLSearchParams(location.search);
   try {
-    const r = await fetch(`/api/match?id=${encodeURIComponent(q.get("id") || "")}&date=${encodeURIComponent(q.get("date") || "")}`);
+    const r = await fetch(`api/match?id=${encodeURIComponent(q.get("id") || "")}&date=${encodeURIComponent(q.get("date") || "")}`);
     const j = await r.json();
     if (!r.ok || !j.ok) throw new Error(j.message || "failed");
     const f = j.fixture, p = j.prediction;
@@ -114,7 +114,7 @@ async function load() {
       ${suspPanel(f.away.name, j.suspensions.away)}
     </div>`;
   } catch (e) {
-    box.innerHTML = `<div class="state">This prediction card could not load.<br><a href="/" style="color:#ff6b6f;font-weight:700">Back to all matches</a></div>`;
+    box.innerHTML = `<div class="state">This prediction card could not load.<br><a href="./" style="color:#ff6b6f;font-weight:700">Back to all matches</a></div>`;
   }
 }
 load();
