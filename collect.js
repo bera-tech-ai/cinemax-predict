@@ -2,11 +2,23 @@
 // Cinemax Predict — Phase 1 collector.
 // Pulls finished matches day by day from the Cinemax API (Vercel copy),
 // stores them + per-match stats in Neon `predictions`, then refreshes
-// league averages + team ratings as of the collection end date.
+// league averages + team ratings over the FULL stored window.
 // Re-runnable: matches/stats are upserted by id, ratings are recomputed.
 //
-// Usage: node collect.js [startDate] [endDate]
-//   defaults: start 2026-08-25, end 2026-12-07
+// Usage:
+//   node collect.js [startDate] [endDate]
+//     defaults: start 2026-08-25, end 2026-12-07 (full backfill window)
+//   node collect.js --incremental
+//     collects only days not yet stored (from the last stored date to
+//     today), then refreshes ratings over the FULL stored window.
+//     Safe to run daily: the second run fetches almost nothing.
+//   node collect.js --since YYYY-MM-DD
+//     same as --incremental but from the given date instead of the last
+//     stored date.
+// Ratings are ALWAYS recomputed over the full stored window (min..max
+// date in predictions.matches), never over just the collected window —
+// otherwise a small daily run would overwrite the ratings with 2 days
+// of data.
 // Env: DATABASE_URL via setenv.js (loaded by lib/api).
 require('/home/hatch/workspace/cloud-bera-merged-test/setenv.js');
 const { Client } = require('/home/hatch/workspace/cinemax-api/node_modules/pg');
@@ -52,11 +64,37 @@ function collectMatches(data, out) {
 }
 
 async function main() {
-  const start = process.argv[2] || '2026-08-25';
-  const end = process.argv[3] || '2026-12-07';
+  const argv = process.argv.slice(2);
+  const incremental = argv.includes('--incremental');
+  const sinceIdx = argv.indexOf('--since');
+  const sinceArg = sinceIdx >= 0 ? argv[sinceIdx + 1] : null;
+  const positional = argv.filter((a) => !a.startsWith('--') && a !== sinceArg);
+  let start = positional[0] || '2026-08-25';
+  let end = positional[1] || '2026-12-07';
   const pg = new Client({ connectionString: process.env.DATABASE_URL });
   await pg.connect();
-  const stats = { days: 0, matchesSeen: 0, finished: 0, statsOk: 0, statsEmpty: 0, statsErr: 0 };
+  const stats = { days: 0, matchesSeen: 0, finished: 0, statsOk: 0, statsEmpty: 0, statsErr: 0, statsSkipped: 0 };
+
+  if (incremental || sinceArg) {
+    const w = await pg.query('SELECT min(date)::text mn, max(date)::text mx FROM predictions.matches');
+    const today = new Date().toISOString().slice(0, 10);
+    if (incremental) {
+      if (w.rows[0].mx) start = w.rows[0].mx; // re-collect the last stored day too (late finishers)
+      else console.log('no stored matches — falling back to the full backfill window');
+    } else {
+      start = sinceArg;
+    }
+    end = today;
+    console.log(`incremental: collecting ${start}..${end} (stored window ${w.rows[0].mn || 'none'}..${w.rows[0].mx || 'none'})`);
+  }
+
+  // Matches that already have a full set of stats stored: skip the
+  // per-match stats API call for them (the upsert below would write
+  // identical values). This is what makes a second incremental run
+  // cheap — only genuinely new matches hit the stats endpoint.
+  const haveStats = new Set(
+    (await pg.query('SELECT DISTINCT match_id FROM predictions.match_stats')).rows.map((r) => r.match_id)
+  );
 
   for (const day of dateRange(start, end)) {
     stats.days += 1;
@@ -89,7 +127,9 @@ async function main() {
          Number.isFinite(homeScore) ? homeScore : null,
          Number.isFinite(awayScore) ? awayScore : null, m.status]
       );
-      // Per-match stats (polite: short pause between calls).
+      // Per-match stats (polite: short pause between calls). Skipped
+      // when the match already has stats stored (see haveStats above).
+      if (haveStats.has(String(m.id))) { stats.statsSkipped += 1; continue; }
       await sleep(120);
       try {
         const periods = await apiGet(`/sports/match/stats?matchId=${m.id}`);
@@ -124,8 +164,12 @@ async function main() {
   }
 
   console.log('collection done:', JSON.stringify(stats));
-  const res = await computeRatings(pg, { trainStart: start, trainEnd: end, leagueIds: LEAGUE_IDS, cutoffDate: end });
-  console.log('ratings refreshed:', JSON.stringify({ teamsRated: res.teamsRated, matchesUsed: res.matchesUsed }));
+  // Ratings are ALWAYS recomputed over the full stored window, never
+  // over just the collected window (see header comment).
+  const w = await pg.query('SELECT min(date)::text mn, max(date)::text mx, count(*) n FROM predictions.matches');
+  if (Number(w.rows[0].n) === 0) { console.log('no matches stored — nothing to rate'); await pg.end(); return; }
+  const res = await computeRatings(pg, { trainStart: w.rows[0].mn, trainEnd: w.rows[0].mx, leagueIds: LEAGUE_IDS, cutoffDate: w.rows[0].mx });
+  console.log(`ratings refreshed over full stored window ${w.rows[0].mn}..${w.rows[0].mx}:`, JSON.stringify({ teamsRated: res.teamsRated, matchesUsed: res.matchesUsed }));
   for (const [id, L] of Object.entries(res.leagueAvgs)) {
     console.log(`  ${L.leagueName}: avgGH=${L.avgGh.toFixed(2)} avgGA=${L.avgGa.toFixed(2)} corners=${L.avgCorners.toFixed(1)} cards=${L.avgCards.toFixed(1)} penShare=${L.penShare === null ? 'n/a' : L.penShare.toFixed(3)} n=${L.count}`);
   }

@@ -12,6 +12,46 @@ const { Client } = require('/home/hatch/workspace/cinemax-api/node_modules/pg');
   await pg.query(`ALTER TABLE predictions.league_averages
     ADD COLUMN IF NOT EXISTS home_advantage NUMERIC,
     ADD COLUMN IF NOT EXISTS dc_rho NUMERIC`);
+  // Additive-only migration for improvement round 2 (shots-on-target
+  // expected-goals blend): per-team SOT rates and league SOT averages.
+  // NOTE: the feed's total-shots field (STAT_TYPE_SHOTS) is dead — all
+  // zeros in every stored match — so only SOT columns exist. The four
+  // total-shots columns added in an earlier draft of this migration are
+  // dropped below if present. Safe to re-run.
+  await pg.query(`ALTER TABLE predictions.team_ratings
+    ADD COLUMN IF NOT EXISTS sot_for_home NUMERIC,
+    ADD COLUMN IF NOT EXISTS sot_for_away NUMERIC,
+    ADD COLUMN IF NOT EXISTS sot_against_home NUMERIC,
+    ADD COLUMN IF NOT EXISTS sot_against_away NUMERIC`);
+  await pg.query(`ALTER TABLE predictions.team_ratings
+    DROP COLUMN IF EXISTS shots_for_home,
+    DROP COLUMN IF EXISTS shots_for_away,
+    DROP COLUMN IF EXISTS shots_against_home,
+    DROP COLUMN IF EXISTS shots_against_away`);
+  await pg.query(`ALTER TABLE predictions.league_averages
+    ADD COLUMN IF NOT EXISTS avg_sot_home NUMERIC,
+    ADD COLUMN IF NOT EXISTS avg_sot_away NUMERIC`);
+  await pg.query(`ALTER TABLE predictions.league_averages
+    DROP COLUMN IF EXISTS avg_shots_home,
+    DROP COLUMN IF EXISTS avg_shots_away`);
+  // Round-2 verdict: the round-2 changes (SOT blend, Platt, gamma
+  // shrinkage, bivariate) all hurt out-of-sample, so the live model
+  // reverts to the fix-round 'corrected' variant. That variant needs
+  // the narrow-grid (±0.30 rho) fits, which the wide-grid fit does not
+  // reproduce — store them so the live model is exactly the tested one.
+  await pg.query(`ALTER TABLE predictions.league_averages
+    ADD COLUMN IF NOT EXISTS gamma_narrow NUMERIC,
+    ADD COLUMN IF NOT EXISTS rho_narrow NUMERIC`);
+  // Fitted model parameters for the live model (blend weight, bivariate
+  // correlation, Platt calibration per totals market), written by the
+  // backtest's live fit. The site will read these, not hardcode them.
+  await pg.query(`
+    CREATE TABLE IF NOT EXISTS predictions.model_params (
+      key TEXT PRIMARY KEY,
+      value JSONB NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+  `);
   await pg.query(`
     CREATE TABLE IF NOT EXISTS predictions.matches (
       match_id TEXT PRIMARY KEY,

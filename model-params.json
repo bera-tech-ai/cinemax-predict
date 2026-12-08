@@ -1,0 +1,70 @@
+{
+ "live": {
+  "variant": "corrected",
+  "blendWeight": 1,
+  "bivarC": 0,
+  "platt": null,
+  "decided": "2026-12-08",
+  "note": "Round-2 changes (SOT blend, Platt totals calibration, gamma shrinkage, bivariate Poisson) all hurt out-of-sample on the walk-forward folds; live model reverts to the fix-round corrected model, best on every pooled market. See BACKTEST.md round-2 section."
+ },
+ "round2": {
+  "blendWeight": 0.75,
+  "bivarC": 0,
+  "loglikV2": -557.9,
+  "loglikV2b": -557.9,
+  "calibN": 174,
+  "calibWindow": "2026-11-17..2026-12-07",
+  "plattV2": {
+   "over25": {
+    "a": 0.175,
+    "b": 0.3,
+    "logLoss": 0.6793,
+    "n": 174
+   },
+   "btts": {
+    "a": 0.225,
+    "b": 0.125,
+    "logLoss": 0.6835,
+    "n": 174
+   },
+   "corners": {
+    "a": 0.35,
+    "b": 0.875,
+    "logLoss": 0.6719,
+    "n": 174
+   },
+   "cards": {
+    "a": -0.325,
+    "b": 1,
+    "logLoss": 0.6612,
+    "n": 174
+   }
+  },
+  "plattV2b": {
+   "over25": {
+    "a": 0.175,
+    "b": 0.3,
+    "logLoss": 0.6795,
+    "n": 174
+   },
+   "btts": {
+    "a": 0.225,
+    "b": 0.1,
+    "logLoss": 0.6839,
+    "n": 174
+   },
+   "corners": {
+    "a": 0.35,
+    "b": 0.875,
+    "logLoss": 0.6719,
+    "n": 174
+   },
+   "cards": {
+    "a": -0.325,
+    "b": 1,
+    "logLoss": 0.6612,
+    "n": 174
+   }
+  }
+ }
+}

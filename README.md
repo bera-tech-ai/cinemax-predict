@@ -20,7 +20,17 @@ historical match data from the Cinemax API sports feed:
   likelihood (see BACKTEST.md): a per-league home-advantage factor gamma
   (the raw goal averages overstated home advantage) and a Dixon–Coles
   rho for the low scorelines (0-0, 1-0, 0-1, 1-1). Stored per league in
-  `league_averages` (`home_advantage`, `dc_rho`).
+  `league_averages` (`gamma_narrow`, `rho_narrow` — the narrow-grid
+  (±0.30 rho) fits the live model uses; `home_advantage`/`dc_rho` hold
+  the shrunk-gamma / wide-grid rho from the round-2 experiment).
+- Round 2 (2026-12-08) tried a shots-on-target expected-goals blend, a
+  Platt totals calibration, gamma shrinkage and a bivariate Poisson —
+  all fitted on nested holdouts and tested on the walk-forward folds.
+  Every one of them hurt out-of-sample, so the live model reverts to the
+  fix-round model above. Full numbers and failure modes in BACKTEST.md.
+  The code for the round-2 variants is kept (`model.js` variants `v2` /
+  `v2b`, `calibrate.js`) for the record, but the live model is
+  `corrected` (see `predictions.model_params`, key `live`).
 - Corners and cards use the same treatment on per-match stats (team
   averages → Poisson totals → P(over 9.5 corners), P(over 3.5 cards)).
 - Penalties and red cards are reported as probabilities only, from
@@ -51,14 +61,24 @@ historical match data from the Cinemax API sports feed:
 ## Files
 
 - `collect.js` — pulls finished matches + stats day by day, upserts into
-  Neon, then refreshes ratings. Re-runnable.
+  Neon, then refreshes ratings. Re-runnable. Incremental mode:
+  `node collect.js --incremental` collects only days not yet stored and
+  recomputes ratings over the FULL stored window (the daily command);
+  `--since YYYY-MM-DD` does the same from a given date.
 - `ratings.js` — recency-weighted attack/defence + corners/cards rates,
-  shrinkage toward league average.
-- `model.js` — pure Poisson model: `predict(homeRating, awayRating,
-  leagueAvg)` → probabilities.
-- `backtest.js` — trains on 2026-08-25..2026-11-23, predicts the holdout
-  2026-11-24..2026-12-07, reports favourite accuracy, Brier score and
-  per-market hit rates vs base rates.
+  shrinkage toward league average. Also fits per-league gamma/rho
+  (narrow ±0.30 and wide ±0.50 grids) and per-team shots-on-target
+  rates (the feed's total-shots field is dead — all zeros — so only
+  SOT is stored).
+- `model.js` — Poisson model: `predict(homeRating, awayRating,
+  leagueAvg, opts)` → probabilities. Variants: `baseline`, `corrected`
+  (live), `v2` (SOT blend + Platt + shrunk gamma, round-2 experiment),
+  `v2b` (v2 with Maher bivariate scorelines).
+- `calibrate.js` — fits the round-2 parameters (blend weight, bivariate
+  c, Platt) on a nested holdout inside the training window.
+- `backtest.js` — walk-forward folds F1/F2/F3 (and F4 if fresh matches
+  exist past 2026-12-07), four variants, writes `backtest-results.json`
+  and the live fit to `model-params.json` + `predictions.model_params`.
 - `BACKTEST.md` — the backtest report.
 - `init-db.js` — creates the `predictions` schema and tables.
 - `lib/api.js` — Cinemax API client (admin key from Neon, never printed).
@@ -68,7 +88,8 @@ historical match data from the Cinemax API sports feed:
 ```sh
 node init-db.js     # once
 node collect.js     # refresh history + ratings (defaults: 2026-08-25..2026-12-07)
-node backtest.js    # re-trains on the pre-holdout window and scores the holdout
+node collect.js --incremental   # DAILY refresh: only new days, ratings over the full stored window
+node backtest.js    # walk-forward folds, four model variants, writes backtest-results.json
 ```
 
 Injuries are a Phase 2 addition (needs a second data source, API-Football).

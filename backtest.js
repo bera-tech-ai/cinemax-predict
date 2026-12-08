@@ -1,25 +1,37 @@
 "use strict";
-// Cinemax Predict — Phase 1 fix-round backtest.
+// Cinemax Predict — round 2 backtest.
 // Walk-forward validation: ratings (with fitted gamma/rho) are trained on
 // each fold's training window only, then scored on that fold's test window.
-// Two variants are scored on identical folds:
-//   baseline  — Phase 1 model exactly (gamma = 1, rho = 0)
-//   corrected — fitted gamma + Dixon-Coles rho
+// Round-2 model parameters (blend weight, bivariate correlation, Platt
+// calibration) are fitted on a NESTED holdout inside each fold's training
+// window (see calibrate.js) — they never see the test fold.
+// Four variants are scored on identical folds:
+//   baseline  — Phase 1 model exactly (gamma = 1, rho = 0, goals only)
+//   corrected — fix-round model (narrow-grid gamma/rho, goals only)
+//   v2        — round 2: shrunk gamma, wide-grid rho, goals+SOT blend,
+//               Platt-calibrated totals
+//   v2b       — v2 with a Maher bivariate-Poisson scoreline matrix
+//               (correlation c) instead of independent Poissons + DC
 // Folds (non-overlapping test windows, so F1+F2 pool honestly):
 //   F1: train 2026-08-25..2026-10-24, test 2026-10-25..2026-11-08
 //   F2: train 2026-08-25..2026-11-09, test 2026-11-10..2026-12-07
 //   F3: train 2026-08-25..2026-11-23, test 2026-11-24..2026-12-07 (the
 //       original Phase 1 holdout, kept for continuity; overlaps F2's test)
+//   F4: added only if the collector has stored finished matches after
+//       2026-12-07 (train ..2026-12-07, test 2026-12-08..max date), and
+//       only if the test window holds >= 20 matches.
 // After scoring, ratings are recomputed over the FULL window so the DB is
-// left in its live state. Writes backtest-results.json.
+// left in its live state, and the live model parameters are fitted and
+// saved to predictions.model_params + model-params.json.
+// Writes backtest-results.json.
 require('/home/hatch/workspace/cloud-bera-merged-test/setenv.js');
 const { Client } = require('/home/hatch/workspace/cinemax-api/node_modules/pg');
 const fs = require('fs');
 const { computeRatings } = require('./ratings');
+const { fitModelParams, saveModelParams, leagueObjFromFit } = require('./calibrate');
 const { predict } = require('./model');
 
 const TRAIN_START = '2026-08-25';
-const FULL_END = '2026-12-07';
 const LEAGUE_IDS = [
   '4663840386660596064', '8879209637879380320', '4807955574736451936',
   '2628213355089131872', '2249910986390010208', '1391412307422509408',
@@ -118,26 +130,64 @@ function summarise(agg) {
   };
 }
 
+// Home-win rate per league over a date window (PL diagnosis: is home
+// advantage in the test window different from the training window?).
+async function homeWinRates(pg, start, end) {
+  const r = await pg.query(
+    `SELECT league_name, count(*) n, avg(CASE WHEN home_score > away_score THEN 1 ELSE 0 END) hw
+     FROM predictions.matches
+     WHERE date >= $1 AND date <= $2 AND status = 'MatchEnded'
+       AND league_id = ANY($3) AND home_score IS NOT NULL
+     GROUP BY league_name`,
+    [start, end, LEAGUE_IDS]
+  );
+  return Object.fromEntries(r.rows.map((x) => [x.league_name, { n: Number(x.n), homeWinRate: +Number(x.hw).toFixed(3) }]));
+}
+
 async function main() {
   const pg = new Client({ connectionString: process.env.DATABASE_URL });
   await pg.connect();
 
-  const foldResults = {};
-  const pooled = { baseline: newAgg(), corrected: newAgg() };
+  // Fresh holdout? Only if the collector has stored finished matches
+  // after 2026-12-07, and only if there are >= 20 of them.
+  const mx = await pg.query(`SELECT max(date)::text mx FROM predictions.matches`);
+  const maxDate = mx.rows[0].mx;
+  const folds = [...FOLDS];
+  if (maxDate > '2026-12-07') {
+    const cnt = await pg.query(
+      `SELECT count(*) n FROM predictions.matches WHERE date > '2026-12-07' AND date <= $1 AND status = 'MatchEnded' AND league_id = ANY($2)`,
+      [maxDate, LEAGUE_IDS]
+    );
+    if (Number(cnt.rows[0].n) >= 20) {
+      folds.push({ name: 'F4', trainStart: TRAIN_START, trainEnd: '2026-12-07', testStart: '2026-12-08', testEnd: maxDate });
+      console.log(`F4 added: fresh holdout 2026-12-08..${maxDate} (n=${cnt.rows[0].n})`);
+    } else {
+      console.log(`no fresh holdout: only ${cnt.rows[0].n} finished matches after 2026-12-07 (need >= 20)`);
+    }
+  } else {
+    console.log('no fresh holdout: no stored matches after 2026-12-07 yet');
+  }
+  const fullEnd = maxDate;
 
-  for (const fold of FOLDS) {
+  const foldResults = {};
+  const pooled = { baseline: newAgg(), corrected: newAgg(), v2: newAgg(), v2b: newAgg() };
+  const variants = ['baseline', 'corrected', 'v2', 'v2b'];
+
+  for (const fold of folds) {
     console.log(`\n=== ${fold.name}: training ${fold.trainStart}..${fold.trainEnd}, testing ${fold.testStart}..${fold.testEnd} ===`);
     const tr = await computeRatings(pg, { trainStart: fold.trainStart, trainEnd: fold.trainEnd, leagueIds: LEAGUE_IDS, cutoffDate: fold.trainEnd });
     console.log(`trained on ${tr.matchesUsed} matches, ${tr.teamsRated} team ratings`);
     for (const [id, f] of Object.entries(tr.fits)) {
       const L = tr.leagueAvgs[id];
-      console.log(`  fit ${L.leagueName}: gamma=${f.gamma.toFixed(2)} rho=${f.rho.toFixed(2)} (n=${f.n})`);
+      console.log(`  fit ${L.leagueName}: gamma raw=${f.gamma.toFixed(2)} shrunk=${f.gammaShrunk.toFixed(2)} rho=${f.rho.toFixed(2)} narrow=${f.rhoNarrow.toFixed(2)} (n=${f.n})`);
     }
 
-    const ratings = await pg.query('SELECT * FROM predictions.team_ratings');
-    const leagues = await pg.query('SELECT * FROM predictions.league_averages');
-    const ratingMap = new Map(ratings.rows.map((r) => [`${r.team_norm}|${r.league_id}`, r]));
-    const leagueMap = new Map(leagues.rows.map((r) => [r.league_id, r]));
+    const params = await fitModelParams(pg, { trainStart: fold.trainStart, trainEnd: fold.trainEnd, leagueIds: LEAGUE_IDS, calibDays: 21 });
+    console.log(`  round-2 params (nested holdout ${params.calibWindow}, n=${params.calibN}): w=${params.blendWeight} c=${params.bivarC} llV2=${params.loglikV2} llV2b=${params.loglikV2b}`);
+    console.log(`  Platt v2: over25 a=${params.plattV2.over25.a} b=${params.plattV2.over25.b}; btts a=${params.plattV2.btts.a} b=${params.plattV2.btts.b}; corners a=${params.plattV2.corners.a} b=${params.plattV2.corners.b}; cards a=${params.plattV2.cards.a} b=${params.plattV2.cards.b}`);
+
+    const trainHw = await homeWinRates(pg, fold.trainStart, fold.trainEnd);
+    const testHw = await homeWinRates(pg, fold.testStart, fold.testEnd);
 
     const hold = await pg.query(
       `SELECT m.match_id, m.date, m.league_id, m.league_name, m.home_team, m.away_team,
@@ -160,78 +210,95 @@ async function main() {
     }
     console.log(`test matches: ${hold.rows.length}`);
 
-    const aggB = newAgg();
-    const aggC = newAgg();
+    const aggs = Object.fromEntries(variants.map((v) => [v, newAgg()]));
     const rows = [];
     for (const m of hold.rows) {
-      const league = leagueMap.get(m.league_id);
-      if (!league) continue;
-      const h = ratingMap.get(`${m.home_team_norm}|${m.league_id}`) || null;
-      const a = ratingMap.get(`${m.away_team_norm}|${m.league_id}`) || null;
-      const leagueObj = {
-        avg_goals_home: Number(league.avg_goals_home),
-        avg_goals_away: Number(league.avg_goals_away),
-        avg_corners: Number(league.avg_corners),
-        avg_cards: Number(league.avg_cards),
-        avg_pens: Number(league.avg_pens),
-        avg_reds: Number(league.avg_reds),
-        penalty_share: league.penalty_share == null ? null : Number(league.penalty_share),
-        home_advantage: league.home_advantage == null ? null : Number(league.home_advantage),
-        dc_rho: league.dc_rho == null ? null : Number(league.dc_rho),
-      };
+      const L = tr.leagueAvgs[m.league_id];
+      if (!L) continue;
+      const leagueObj = leagueObjFromFit(L, tr.fits[m.league_id]);
+      const h = tr.ratings.get(`${m.league_id}|${m.home_team_norm}`) || null;
+      const a = tr.ratings.get(`${m.league_id}|${m.away_team_norm}`) || null;
       const st = statsByMatch[m.match_id] || {};
-      const pb = predict(h, a, leagueObj, { variant: 'baseline' });
-      const pc = predict(h, a, leagueObj, { variant: 'corrected' });
-      const sb = scoreMatch(aggB, pb, m, st);
-      const sc = scoreMatch(aggC, pc, m, st);
-      if (fold.name !== 'F3') { // F3 overlaps F2's test window; keep pooled double-count free
-        scoreMatch(pooled.baseline, pb, m, st);
-        scoreMatch(pooled.corrected, pc, m, st);
+      const preds = {
+        baseline: predict(h, a, leagueObj, { variant: 'baseline' }),
+        corrected: predict(h, a, leagueObj, { variant: 'corrected' }),
+        v2: predict(h, a, leagueObj, { variant: 'v2', blendWeight: params.blendWeight, platt: params.plattV2 }),
+        v2b: predict(h, a, leagueObj, { variant: 'v2b', blendWeight: params.blendWeight, bivarC: params.bivarC, platt: params.plattV2b }),
+      };
+      const scored = {};
+      for (const v of variants) {
+        scored[v] = scoreMatch(aggs[v], preds[v], m, st);
+        if (fold.name === 'F1' || fold.name === 'F2' || fold.name === 'F4') scoreMatch(pooled[v], preds[v], m, st);
       }
       rows.push({
         date: m.date.toISOString().slice(0, 10), league: m.league_name,
         match: `${m.home_team} ${m.home_score}-${m.away_score} ${m.away_team}`,
-        baseline: { fav: sb.fav, actual: sb.actual, brier: +sb.brier.toFixed(3) },
-        corrected: { fav: sc.fav, actual: sc.actual, brier: +sc.brier.toFixed(3) },
+        baseline: { fav: scored.baseline.fav, actual: scored.baseline.actual, brier: +scored.baseline.brier.toFixed(3) },
+        corrected: { fav: scored.corrected.fav, actual: scored.corrected.actual, brier: +scored.corrected.brier.toFixed(3) },
+        v2: { fav: scored.v2.fav, actual: scored.v2.actual, brier: +scored.v2.brier.toFixed(3) },
+        v2b: { fav: scored.v2b.fav, actual: scored.v2b.actual, brier: +scored.v2b.brier.toFixed(3) },
       });
     }
     foldResults[fold.name] = {
       trainWindow: `${fold.trainStart}..${fold.trainEnd}`,
       testWindow: `${fold.testStart}..${fold.testEnd}`,
-      fits: Object.fromEntries(Object.entries(tr.fits).map(([id, f]) => [tr.leagueAvgs[id].leagueName, { gamma: f.gamma, rho: f.rho, n: f.n }])),
-      baseline: summarise(aggB),
-      corrected: summarise(aggC),
+      fits: Object.fromEntries(Object.entries(tr.fits).map(([id, f]) => [tr.leagueAvgs[id].leagueName, {
+        gammaRaw: f.gamma, gammaShrunk: +f.gammaShrunk.toFixed(3), gammaNarrow: f.gammaNarrow,
+        rho: f.rho, rhoNarrow: f.rhoNarrow, n: f.n,
+      }])),
+      params,
+      homeWinRates: { train: trainHw, test: testHw },
+      baseline: summarise(aggs.baseline),
+      corrected: summarise(aggs.corrected),
+      v2: summarise(aggs.v2),
+      v2b: summarise(aggs.v2b),
       rows,
     };
-    const sb = foldResults[fold.name].baseline;
-    const sc = foldResults[fold.name].corrected;
-    console.log(`${fold.name} baseline : n=${sb.n} fav=${(100 * sb.x12.favouriteAccuracy).toFixed(1)}% brier=${sb.x12.brier}`);
-    console.log(`${fold.name} corrected: n=${sc.n} fav=${(100 * sc.x12.favouriteAccuracy).toFixed(1)}% brier=${sc.x12.brier}`);
+    for (const v of variants) {
+      const s = foldResults[fold.name][v];
+      console.log(`${fold.name} ${v.padEnd(9)}: n=${s.n} fav=${(100 * s.x12.favouriteAccuracy).toFixed(1)}% brier=${s.x12.brier} over25=${(100 * s.over25.pickAccuracy).toFixed(1)}% btts=${(100 * s.btts.pickAccuracy).toFixed(1)}%`);
+    }
   }
 
+  const pooledNames = folds.filter((f) => f.name === 'F1' || f.name === 'F2' || f.name === 'F4').map((f) => f.name).join('+');
   const pooledSummary = {
-    testWindow: 'F1+F2 pooled (non-overlapping): 2026-10-25..2026-11-08 + 2026-11-10..2026-12-07',
+    testWindow: `pooled ${pooledNames} (non-overlapping)`,
     baseline: summarise(pooled.baseline),
     corrected: summarise(pooled.corrected),
+    v2: summarise(pooled.v2),
+    v2b: summarise(pooled.v2b),
   };
-  console.log('\n=== POOLED F1+F2 ===');
+  console.log(`\n=== POOLED ${pooledNames} ===`);
   console.log(JSON.stringify(pooledSummary, null, 1));
   console.log('\n=== F3 (original holdout, for continuity) ===');
-  console.log(JSON.stringify({ baseline: foldResults.F3.baseline, corrected: foldResults.F3.corrected }, null, 1));
+  console.log(JSON.stringify({
+    baseline: foldResults.F3.baseline, corrected: foldResults.F3.corrected,
+    v2: foldResults.F3.v2, v2b: foldResults.F3.v2b,
+  }, null, 1));
 
   const out = {
-    method: 'walk-forward, 3 folds; baseline = Phase 1 model (gamma=1, rho=0); corrected = fitted gamma + Dixon-Coles rho',
+    method: 'walk-forward, folds F1/F2/F3 (+F4 if fresh data); baseline = Phase 1 model (gamma=1, rho=0); corrected = fix-round model (narrow-grid gamma/rho); v2 = round 2 (shrunk gamma, wide-grid rho, goals+SOT blend, Platt totals); v2b = v2 with Maher bivariate-Poisson scorelines',
     folds: foldResults,
-    pooledF1F2: pooledSummary,
+    pooled: pooledSummary,
   };
   fs.writeFileSync(__dirname + '/backtest-results.json', JSON.stringify(out, null, 1));
 
   console.log('\nrestoring live ratings over the full window…');
-  const res = await computeRatings(pg, { trainStart: TRAIN_START, trainEnd: FULL_END, leagueIds: LEAGUE_IDS, cutoffDate: FULL_END });
+  const res = await computeRatings(pg, { trainStart: TRAIN_START, trainEnd: fullEnd, leagueIds: LEAGUE_IDS, cutoffDate: fullEnd });
   console.log('live ratings restored:', JSON.stringify({ teamsRated: res.teamsRated, matchesUsed: res.matchesUsed }));
   for (const [id, f] of Object.entries(res.fits)) {
-    console.log(`  live fit ${res.leagueAvgs[id].leagueName}: gamma=${f.gamma.toFixed(2)} rho=${f.rho.toFixed(2)} (n=${f.n})`);
+    console.log(`  live fit ${res.leagueAvgs[id].leagueName}: gamma raw=${f.gamma.toFixed(2)} shrunk=${f.gammaShrunk.toFixed(2)} rho=${f.rho.toFixed(2)} (n=${f.n})`);
   }
+
+  console.log('\nfitting live model parameters over the full window…');
+  const liveParams = await fitModelParams(pg, { trainStart: TRAIN_START, trainEnd: fullEnd, leagueIds: LEAGUE_IDS, calibDays: 21 });
+  await saveModelParams(pg, liveParams);
+  fs.writeFileSync(__dirname + '/model-params.json', JSON.stringify(liveParams, null, 1));
+  console.log('live params saved to predictions.model_params + model-params.json:', JSON.stringify({
+    blendWeight: liveParams.blendWeight, bivarC: liveParams.bivarC,
+    calibWindow: liveParams.calibWindow, calibN: liveParams.calibN,
+  }));
+
   await pg.end();
   console.log('backtest done');
 }
