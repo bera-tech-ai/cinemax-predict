@@ -10,8 +10,52 @@
 // strength k = 4 effective matches, so thin histories don't produce wild
 // attack/defence numbers. Attack/defence are clamped to [0.25, 2.5].
 
+const { poissonPmf, dixonColesTau } = require('./model');
+
 const HALF_LIFE_DAYS = 30;
 const SHRINK_K = 4;
+
+// Fit the home-advantage correction (gamma) and Dixon-Coles draw
+// correlation (rho) for one league by maximum likelihood on its training
+// matches, given the final team ratings. gamma scales home goals up and
+// away goals down (xGh * gamma, xGa / gamma), preserving total goals;
+// rho adjusts the four low scorelines (0-0, 1-0, 0-1, 1-1).
+// Grid search: gamma 0.70..1.10, rho -0.30..0.30, step 0.01.
+// The log-likelihood splits cleanly: the Poisson part depends on gamma
+// only, the tau part on (gamma, rho) for low scorelines only.
+// Returns { gamma, rho, loglik, n }.
+function fitGammaRho(leagueMatches, ratingFor, avgGh, avgGa) {
+  const prepared = [];
+  for (const m of leagueMatches) {
+    const h = ratingFor(m.home_team_norm) || { attack_home: 1, attack_away: 1, defence_home: 1, defence_away: 1 };
+    const a = ratingFor(m.away_team_norm) || { attack_home: 1, attack_away: 1, defence_home: 1, defence_away: 1 };
+    const lam0 = h.attack_home * a.defence_away * avgGh;
+    const mu0 = a.attack_away * h.defence_home * avgGa;
+    if (!(lam0 > 0) || !(mu0 > 0)) continue;
+    prepared.push({ hs: m.home_score, as: m.away_score, lam0, mu0 });
+  }
+  if (prepared.length < 20) return { gamma: 1, rho: 0, loglik: null, n: prepared.length };
+  let best = { gamma: 1, rho: 0, loglik: -Infinity };
+  for (let gi = 70; gi <= 110; gi++) {
+    const gamma = gi / 100;
+    let base = 0;
+    const low = [];
+    for (const p of prepared) {
+      const lam = p.lam0 * gamma;
+      const mu = p.mu0 / gamma;
+      base += Math.log(poissonPmf(p.hs, lam)) + Math.log(poissonPmf(p.as, mu));
+      if ((p.hs === 0 || p.hs === 1) && (p.as === 0 || p.as === 1)) low.push({ hs: p.hs, as: p.as, lam, mu });
+    }
+    for (let ri = -30; ri <= 30; ri++) {
+      const rho = ri / 100;
+      let ll = base;
+      for (const p of low) ll += Math.log(dixonColesTau(p.hs, p.as, p.lam, p.mu, rho));
+      if (ll > best.loglik) best = { gamma, rho, loglik: ll };
+    }
+  }
+  best.n = prepared.length;
+  return best;
+}
 
 function weightFor(matchDate, cutoffDate) {
   const ageMs = new Date(cutoffDate) - new Date(matchDate);
@@ -120,7 +164,7 @@ async function computeRatings(db, { trainStart, trainEnd, leagueIds, cutoffDate 
     if (rH !== null && rA !== null) { home.reds += w * rH; away.reds += w * rA; }
   }
 
-  // ---- write league averages ----
+  // ---- league averages (in memory first; gamma/rho fitted below) ----
   const leagueAvgs = {};
   for (const [leagueId, L] of Object.entries(leagues)) {
     const avgGh = L.wSum ? L.gh / L.wSum : 0;
@@ -130,36 +174,61 @@ async function computeRatings(db, { trainStart, trainEnd, leagueIds, cutoffDate 
     const avgPens = L.wStats ? L.pens / L.wStats : null;
     const avgReds = L.wStats ? L.reds / L.wStats : null;
     const penShare = L.goalsStats > 0 ? L.penGoals / L.goalsStats : null;
-    leagueAvgs[leagueId] = { leagueId, leagueName: L.name, avgGh, avgGa, avgCorners, avgCards, avgPens, avgReds, penShare, count: L.count };
+    leagueAvgs[leagueId] = { leagueId, leagueName: L.name, avgGh, avgGa, avgCorners, avgCards, avgPens, avgReds, penShare, count: L.count, gamma: 1, rho: 0 };
+  }
+
+  // ---- final team ratings (in memory) ----
+  const finalRatings = new Map();
+  for (const t of Object.values(teams)) {
+    const L = leagueAvgs[t.leagueId];
+    if (!L || !L.avgGh || !L.avgGa) continue;
+    const shrink = (raw, prior, wSum) => (raw * wSum + prior * SHRINK_K) / (wSum + SHRINK_K);
+    const r = {
+      norm: t.norm, name: t.name, leagueId: t.leagueId, leagueName: t.leagueName,
+      attack_home: clamp(shrink(t.wHome ? t.gfHome / t.wHome / L.avgGh : 1, 1, t.wHome), 0.25, 2.5),
+      attack_away: clamp(shrink(t.wAway ? t.gfAway / t.wAway / L.avgGa : 1, 1, t.wAway), 0.25, 2.5),
+      defence_home: clamp(shrink(t.wHome ? t.gaHome / t.wHome / L.avgGh : 1, 1, t.wHome), 0.25, 2.5),
+      defence_away: clamp(shrink(t.wAway ? t.gaAway / t.wAway / L.avgGa : 1, 1, t.wAway), 0.25, 2.5),
+      corners_for: shrink(t.wStats ? (t.cornersFor / t.wStats) : L.avgCorners / 2, L.avgCorners / 2, t.wStats),
+      corners_against: shrink(t.wStats ? (t.cornersAgainst / t.wStats) : L.avgCorners / 2, L.avgCorners / 2, t.wStats),
+      cards_for: shrink(t.wStats ? (t.cardsFor / t.wStats) : L.avgCards / 2, L.avgCards / 2, t.wStats),
+      cards_against: shrink(t.wStats ? (t.cardsAgainst / t.wStats) : L.avgCards / 2, L.avgCards / 2, t.wStats),
+      penalty_rate: shrink(t.wStats ? (t.pens / t.wStats) : 0, 0, t.wStats),
+      red_rate: shrink(t.wStats ? (t.reds / t.wStats) : 0, 0, t.wStats),
+      games: t.games,
+    };
+    finalRatings.set(`${t.leagueId}|${t.norm}`, r);
+  }
+
+  // ---- fit gamma / rho per league on the same training matches ----
+  const fits = {};
+  for (const [leagueId, L] of Object.entries(leagueAvgs)) {
+    const lm = matches.filter((m) => m.league_id === leagueId);
+    const fit = fitGammaRho(lm, (norm) => finalRatings.get(`${leagueId}|${norm}`), L.avgGh, L.avgGa);
+    L.gamma = fit.gamma;
+    L.rho = fit.rho;
+    fits[leagueId] = fit;
+  }
+
+  // ---- write league averages (with fitted gamma / rho) ----
+  for (const [leagueId, L] of Object.entries(leagueAvgs)) {
     await db.query(
       `INSERT INTO predictions.league_averages
-         (league_id, league_name, avg_goals_home, avg_goals_away, avg_corners, avg_cards, avg_pens, avg_reds, penalty_share, matches_count, updated_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10, now())
+         (league_id, league_name, avg_goals_home, avg_goals_away, avg_corners, avg_cards, avg_pens, avg_reds, penalty_share, home_advantage, dc_rho, matches_count, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12, now())
        ON CONFLICT (league_id) DO UPDATE SET league_name=EXCLUDED.league_name,
          avg_goals_home=EXCLUDED.avg_goals_home, avg_goals_away=EXCLUDED.avg_goals_away,
          avg_corners=EXCLUDED.avg_corners, avg_cards=EXCLUDED.avg_cards,
          avg_pens=EXCLUDED.avg_pens, avg_reds=EXCLUDED.avg_reds,
-         penalty_share=EXCLUDED.penalty_share, matches_count=EXCLUDED.matches_count, updated_at=now()`,
-      [leagueId, L.name, avgGh, avgGa, avgCorners, avgCards, avgPens, avgReds, penShare, L.count]
+         penalty_share=EXCLUDED.penalty_share, home_advantage=EXCLUDED.home_advantage,
+         dc_rho=EXCLUDED.dc_rho, matches_count=EXCLUDED.matches_count, updated_at=now()`,
+      [leagueId, L.leagueName, L.avgGh, L.avgGa, L.avgCorners, L.avgCards, L.avgPens, L.avgReds, L.penShare, L.gamma, L.rho, L.count]
     );
   }
 
   // ---- write team ratings ----
   let rated = 0;
-  for (const t of Object.values(teams)) {
-    const L = leagueAvgs[t.leagueId];
-    if (!L || !L.avgGh || !L.avgGa) continue;
-    const shrink = (raw, prior, wSum) => (raw * wSum + prior * SHRINK_K) / (wSum + SHRINK_K);
-    const atkH = clamp(shrink(t.wHome ? t.gfHome / t.wHome / L.avgGh : 1, 1, t.wHome), 0.25, 2.5);
-    const atkA = clamp(shrink(t.wAway ? t.gfAway / t.wAway / L.avgGa : 1, 1, t.wAway), 0.25, 2.5);
-    const defH = clamp(shrink(t.wHome ? t.gaHome / t.wHome / L.avgGh : 1, 1, t.wHome), 0.25, 2.5);
-    const defA = clamp(shrink(t.wAway ? t.gaAway / t.wAway / L.avgGa : 1, 1, t.wAway), 0.25, 2.5);
-    const cornersFor = shrink(t.wStats ? (t.cornersFor / t.wStats) : L.avgCorners / 2, L.avgCorners / 2, t.wStats);
-    const cornersAgainst = shrink(t.wStats ? (t.cornersAgainst / t.wStats) : L.avgCorners / 2, L.avgCorners / 2, t.wStats);
-    const cardsFor = shrink(t.wStats ? (t.cardsFor / t.wStats) : L.avgCards / 2, L.avgCards / 2, t.wStats);
-    const cardsAgainst = shrink(t.wStats ? (t.cardsAgainst / t.wStats) : L.avgCards / 2, L.avgCards / 2, t.wStats);
-    const penRate = shrink(t.wStats ? (t.pens / t.wStats) : 0, 0, t.wStats);
-    const redRate = shrink(t.wStats ? (t.reds / t.wStats) : 0, 0, t.wStats);
+  for (const r of finalRatings.values()) {
     await db.query(
       `INSERT INTO predictions.team_ratings
          (team_norm, team_name, league_id, league_name, attack_home, attack_away,
@@ -173,12 +242,12 @@ async function computeRatings(db, { trainStart, trainEnd, leagueIds, cutoffDate 
          corners_against=EXCLUDED.corners_against, cards_for=EXCLUDED.cards_for,
          cards_against=EXCLUDED.cards_against, penalty_rate=EXCLUDED.penalty_rate,
          red_rate=EXCLUDED.red_rate, matches_played=EXCLUDED.matches_played, updated_at=now()`,
-      [t.norm, t.name, t.leagueId, t.leagueName, atkH, atkA, defH, defA,
-       cornersFor, cornersAgainst, cardsFor, cardsAgainst, penRate, redRate, t.games]
+      [r.norm, r.name, r.leagueId, r.leagueName, r.attack_home, r.attack_away, r.defence_home, r.defence_away,
+       r.corners_for, r.corners_against, r.cards_for, r.cards_against, r.penalty_rate, r.red_rate, r.games]
     );
     rated += 1;
   }
-  return { leagueAvgs, teamsRated: rated, matchesUsed: matches.length };
+  return { leagueAvgs, teamsRated: rated, matchesUsed: matches.length, fits };
 }
 
-module.exports = { computeRatings, weightFor };
+module.exports = { computeRatings, weightFor, fitGammaRho };

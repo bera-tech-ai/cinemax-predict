@@ -16,6 +16,11 @@ historical match data from the Cinemax API sports feed:
   thin histories shrunk toward the league average.
 - Expected goals feed a Poisson scoreline distribution, which gives
   P(home/draw/away), P(over/under 2.5) and P(both teams to score).
+- Two fitted corrections, both learned from the training data by maximum
+  likelihood (see BACKTEST.md): a per-league home-advantage factor gamma
+  (the raw goal averages overstated home advantage) and a Dixon–Coles
+  rho for the low scorelines (0-0, 1-0, 0-1, 1-1). Stored per league in
+  `league_averages` (`home_advantage`, `dc_rho`).
 - Corners and cards use the same treatment on per-match stats (team
   averages → Poisson totals → P(over 9.5 corners), P(over 3.5 cards)).
 - Penalties and red cards are reported as probabilities only, from

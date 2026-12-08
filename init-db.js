@@ -7,6 +7,11 @@ const { Client } = require('/home/hatch/workspace/cinemax-api/node_modules/pg');
   const pg = new Client({ connectionString: process.env.DATABASE_URL });
   await pg.connect();
   await pg.query(`CREATE SCHEMA IF NOT EXISTS predictions`);
+  // Additive-only migration for the Phase 1 fix round (home advantage +
+  // Dixon-Coles rho fitted per league). Safe to re-run.
+  await pg.query(`ALTER TABLE predictions.league_averages
+    ADD COLUMN IF NOT EXISTS home_advantage NUMERIC,
+    ADD COLUMN IF NOT EXISTS dc_rho NUMERIC`);
   await pg.query(`
     CREATE TABLE IF NOT EXISTS predictions.matches (
       match_id TEXT PRIMARY KEY,
@@ -63,6 +68,8 @@ const { Client } = require('/home/hatch/workspace/cinemax-api/node_modules/pg');
       avg_pens NUMERIC,
       avg_reds NUMERIC,
       penalty_share NUMERIC,
+      home_advantage NUMERIC,
+      dc_rho NUMERIC,
       matches_count INT NOT NULL,
       updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
     );

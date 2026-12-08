@@ -1,10 +1,14 @@
 "use strict";
-// Cinemax Predict — Poisson goals model.
+// Cinemax Predict — Poisson goals model, with a fitted home-advantage
+// correction (gamma) and a Dixon-Coles draw correction (rho).
 // Pure, deterministic functions. No LLM, no network, no paid service.
-//   predict(homeRating, awayRating, leagueAvg) -> probabilities
+//   predict(homeRating, awayRating, league, opts) -> probabilities
 // Ratings come from predictions.team_ratings (see ratings.js); leagueAvg
-// from predictions.league_averages. A null rating falls back to a
-// league-average team (attack/defence 1.0, corners/cards at league mean).
+// from predictions.league_averages, which also carries the fitted
+// home_advantage (gamma) and dc_rho per league. A null rating falls back
+// to a league-average team (attack/defence 1.0, corners/cards at league
+// mean). opts.variant 'baseline' reproduces the Phase 1 model (gamma = 1,
+// rho = 0) for A/B backtesting; 'corrected' (default) uses the fits.
 //
 // First-goal method: our data records penalty goals but NEVER how a goal
 // was scored (goal events carry reason UNKNOWN), so the split is
@@ -25,6 +29,21 @@ function poissonCdf(k, lambda) {
   return s;
 }
 
+// Dixon–Coles adjustment for the four low scorelines. tau multiplies the
+// independent-Poisson probability of that scoreline. rho < 0 (the usual
+// fitted value) raises 0-0 and 1-1 and lowers 1-0 and 0-1 — i.e. more
+// draws, which independent Poissons undercount. Clamped to a small
+// positive floor so a log-likelihood never sees a negative probability.
+function dixonColesTau(hs, as, lambda, mu, rho) {
+  if (rho === 0 || rho == null) return 1;
+  let t = 1;
+  if (hs === 0 && as === 0) t = 1 - lambda * mu * rho;
+  else if (hs === 1 && as === 0) t = 1 + lambda * rho;
+  else if (hs === 0 && as === 1) t = 1 + mu * rho;
+  else if (hs === 1 && as === 1) t = 1 - rho;
+  return Math.max(t, 0.05);
+}
+
 function fallbackTeam(league) {
   const num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
   const avgC = num(league.avg_corners);
@@ -38,7 +57,7 @@ function fallbackTeam(league) {
   };
 }
 
-function predict(homeRating, awayRating, league) {
+function predict(homeRating, awayRating, league, opts) {
   // pg returns NUMERIC columns as strings; coerce everything to numbers
   // here so the model works on raw DB rows. Addition on strings would
   // concatenate ("4.5"+"4.2") and poison corners/cards with NaN.
@@ -60,19 +79,42 @@ function predict(homeRating, awayRating, league) {
   const avgGh = num(league.avg_goals_home, 1.3);
   const avgGa = num(league.avg_goals_away, 1.2);
 
-  const xGh = h.attack_home * a.defence_away * avgGh;
-  const xGa = a.attack_away * h.defence_home * avgGa;
+  // Home-advantage correction (gamma) and Dixon-Coles draw correlation
+  // (rho), fitted per league by maximum likelihood on the training
+  // matches (see ratings.js). gamma scales home goals up and away goals
+  // down, preserving total goals — it corrects the *split*, which is
+  // where the Phase 1 model was biased (home overrated, away underrated),
+  // while the totals markets were already well calibrated.
+  // Variant 'baseline' reproduces the Phase 1 model exactly (gamma = 1,
+  // rho = 0) so the backtest can A/B the correction on identical folds.
+  const variant = (opts && opts.variant) || 'corrected';
+  const gammaRaw = variant === 'baseline' ? 1
+    : num(league.home_advantage, 1);
+  // Guard: a null/missing/zero gamma must mean "no correction" (1), never 0.
+  const gamma = gammaRaw > 0 ? gammaRaw : 1;
+  const rho = variant === 'baseline' ? 0
+    : num(league.dc_rho, 0);
 
-  // Scoreline distribution (independent Poissons, capped at 10 goals).
-  let pHome = 0, pDraw = 0, pAway = 0, pOver25 = 0, pBtts = 0;
-  let pHome0 = 0, pAway0 = 0;
+  const xGh = h.attack_home * a.defence_away * avgGh * gamma;
+  const xGa = a.attack_away * h.defence_home * avgGa / gamma;
+
+  // Scoreline distribution: independent Poissons, Dixon-Coles adjusted
+  // on the four low scorelines, then renormalised so the matrix sums to 1.
+  const cell = [];
+  let total = 0;
   for (let i = 0; i <= MAX_GOALS; i++) {
+    cell[i] = [];
     const pi = poissonPmf(i, xGh);
-    if (i === 0) pHome0 = pi;
     for (let j = 0; j <= MAX_GOALS; j++) {
-      const pj = poissonPmf(j, xGa);
-      if (j === 0) pAway0 = pj;
-      const p = pi * pj;
+      const p = pi * poissonPmf(j, xGa) * dixonColesTau(i, j, xGh, xGa, rho);
+      cell[i][j] = p;
+      total += p;
+    }
+  }
+  let pHome = 0, pDraw = 0, pAway = 0, pOver25 = 0, pBtts = 0;
+  for (let i = 0; i <= MAX_GOALS; i++) {
+    for (let j = 0; j <= MAX_GOALS; j++) {
+      const p = cell[i][j] / total;
       if (i > j) pHome += p;
       else if (i === j) pDraw += p;
       else pAway += p;
@@ -80,7 +122,6 @@ function predict(homeRating, awayRating, league) {
       if (i > 0 && j > 0) pBtts += p;
     }
   }
-  void pHome0; void pAway0;
 
   // Corners: each team's total-corners rate, averaged.
   const lambdaCorners = (h.corners_for + h.corners_against + a.corners_for + a.corners_against) / 2;
@@ -94,6 +135,8 @@ function predict(homeRating, awayRating, league) {
   return {
     xGHome: +xGh.toFixed(3),
     xGAway: +xGa.toFixed(3),
+    gamma: +gamma.toFixed(4),
+    rho: +rho.toFixed(4),
     homeWin: +pHome.toFixed(4),
     draw: +pDraw.toFixed(4),
     awayWin: +pAway.toFixed(4),
@@ -117,4 +160,4 @@ function predict(homeRating, awayRating, league) {
   };
 }
 
-module.exports = { predict, poissonPmf, poissonCdf, fallbackTeam };
+module.exports = { predict, poissonPmf, poissonCdf, fallbackTeam, dixonColesTau };
