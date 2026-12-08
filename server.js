@@ -83,14 +83,17 @@ async function apiGet(p) {
 
 // --- team-name matching ---
 // Same normalisation the collector used, so site lookups line up with
-// stored ratings. Known collisions in that normalisation: "Real Madrid"
-// and "Atletico Madrid" both -> "madrid" (Atletico has no rating row of
-// its own), "Athletic Club" -> "". Exact-name matches win; ambiguous
-// normalised matches are refused so we never show another team's numbers.
+// stored ratings. real/atletico/athletic/club are NOT stripped —
+// stripping them merged Real Madrid with Atletico Madrid (both "madrid")
+// and reduced Athletic Club to "" (fixed 2026-12-08; ratings recomputed).
+// Exact-name matches win; ambiguous normalised matches are refused so
+// we never show another team's numbers. Keep identical to lib/api.js.
 function normalizeTeam(name) {
   return String(name || "")
     .toLowerCase()
-    .replace(/\b(fc|cf|sc|ac|as|ssc|us|ud|rc|real|club|athletic|atletico|atlético)\b/g, "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\b(fc|cf|sc|ac|as|ssc|us|ud|rc)\b/g, "")
     .replace(/[^a-z0-9]/g, "")
     .trim();
 }
