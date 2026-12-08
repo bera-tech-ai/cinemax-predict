@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cinemax Predict — Match Probabilities</title>
+<meta name="description" content="Football match probabilities from a statistical model: result, corners, cards, goals and more. Probabilities, not promises.">
+<link rel="stylesheet" href="/app.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%23FF151B'/%3E%3Cpath d='M8 5v14l11-7z' fill='white'/%3E%3C/svg%3E">
+</head>
+<body>
+<header class="site">
+  <div class="header-in">
+    <a class="logo" href="/">
+      <span class="mark"><svg viewBox="0 0 24 24" width="18" height="18"><path d="M8 5v14l11-7z" fill="#FFFFFF"/></svg></span>
+      <span>CINEMAX <span class="thin">PREDICT</span></span>
+    </a>
+    <span class="header-note">Probabilities, not promises</span>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="hero">
+    <span class="kicker">Statistical model · 6 leagues</span>
+    <h1>Who wins, and <em>how likely</em> is it?</h1>
+    <p>Every match below carries probabilities from a model trained on past results —
+       result, corners, cards, goals and more. Tap a match for the full card.</p>
+  </section>
+
+  <section class="truth" aria-label="How the model performed in testing">
+    <h2>Tested before it was shown to you</h2>
+    <p>We backtested the model on 322 past matches it had never seen. Picking the favourite,
+       corners and cards beat guessing. Goals markets (over/under, both teams to score) did not —
+       they are shown for context, without claiming an edge. Nothing here is a sure tip.</p>
+    <div class="nums">
+      <div class="num"><b>49.1%</b><span>favourite picked right (33% is random)</span></div>
+      <div class="num"><b>57.5%</b><span>over 9.5 corners called right</span></div>
+      <div class="num"><b>57.5%</b><span>over 3.5 cards called right</span></div>
+    </div>
+  </section>
+
+  <div id="fixtures">
+    <div class="state"><div class="spin"></div>Loading upcoming matches…</div>
+  </div>
+
+  <footer class="site">
+    <b>CINEMAX PREDICT</b> — probabilities from a Poisson model fitted on past results
+    (Premier League, La Liga, Serie A, Bundesliga, Ligue 1, Champions League).
+    Probabilities are estimates, not guarantees. Please bet responsibly, if at all.
+  </footer>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>

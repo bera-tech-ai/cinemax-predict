@@ -1,9 +1,33 @@
 # Cinemax Predict
 
-Standalone football match-prediction site. Phase 1 (this repo, so far) is the
-data collector, the ratings store, the Poisson prediction model, and the
-backtest. No website yet — that comes after the backtest numbers are shown
-and judged.
+Standalone football match-prediction site (v1 live on Vercel, 2026-12-08).
+The data collector, ratings store and Poisson model were built and
+backtested first (see BACKTEST.md — read it before trusting any number);
+the website is a thin presentation layer over that model.
+
+## Website (v1)
+
+- `server.js` — zero-framework Node server (pg only). Exports its handler
+  for Vercel (`api/index.js`) and listens when run directly (`npm start`).
+  - `GET /api/fixtures` — upcoming matches (today + next 2 days,
+    Africa/Nairobi) in the 6 modelled leagues, headline prediction each.
+  - `GET /api/match?id=&date=` — full card: 1X2 %, over/under, BTTS,
+    corners, cards, penalty/red-card chances, first-goal split (league
+    penalty share vs open play or header — headers are not recorded
+    separately), last-5 form, table position, last meetings, red-card
+    suspensions from each team's last stored match. Injuries not in v1.
+  - Explanation text is template-generated from the computed numbers.
+- `webroot/` — static frontend (home + match page), Cinemax black/red theme.
+- Env: `DATABASE_URL` and `CX_API_KEY` (sensitive Vercel env vars; locally
+  DATABASE_URL falls back to the workspace setenv.js and the API key is
+  fetched from Neon if unset). `set-vercel-env.cjs` sets both on Vercel.
+- Honest presentation: probabilities, never "sure tips". Favourite,
+  corners and cards beat guessing in backtesting (49.1% / 57.5% / 57.5%
+  pooled); over/under and BTTS are shown without claiming an edge.
+- Team matching is exact-name first: the collector's name normalisation
+  merges Atletico Madrid into Real Madrid ("madrid"), so Atletico has no
+  rating row and the site uses league-average ratings for it (flagged on
+  the card) rather than showing Real Madrid's numbers.
 
 ## How predictions work
 

@@ -1,1 +1,20 @@
-{"description":"Standalone football match predictions — Poisson model on Cinemax API sports data. Phase 1: collector, ratings, model, backtest.","license":"MIT","name":"cinemax-predict","private":false,"scripts":{"backtest":"node backtest.js","collect":"node collect.js","init-db":"node init-db.js"},"version":"0.1.0"}
+{
+  "description": "Cinemax Predict — football match probabilities (Poisson model) with a public website.",
+  "license": "MIT",
+  "name": "cinemax-predict",
+  "private": false,
+  "scripts": {
+    "start": "node server.js",
+    "backtest": "node backtest.js",
+    "collect": "node collect.js",
+    "init-db": "node init-db.js"
+  },
+  "version": "1.0.0",
+  "dependencies": {
+    "pg": "^8.23.1"
+  },
+  "main": "server.js",
+  "engines": {
+    "node": ">=18"
+  }
+}
