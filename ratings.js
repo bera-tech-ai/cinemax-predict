@@ -1,0 +1,184 @@
+"use strict";
+// Ratings computation for Cinemax Predict.
+// Pure arithmetic on the stored matches + match_stats tables.
+//   computeRatings(db, { trainStart, trainEnd, leagueIds, cutoffDate })
+//     - trainStart/trainEnd: ISO dates (inclusive) of finished matches to learn from
+//     - cutoffDate: the "as of" date for recency weights (defaults to trainEnd)
+//     - writes predictions.league_averages + predictions.team_ratings
+// Recency: exponential decay, weight = 0.5 ^ (ageDays / 30).
+// Shrinkage: a team's rates are pulled toward the league average with
+// strength k = 4 effective matches, so thin histories don't produce wild
+// attack/defence numbers. Attack/defence are clamped to [0.25, 2.5].
+
+const HALF_LIFE_DAYS = 30;
+const SHRINK_K = 4;
+
+function weightFor(matchDate, cutoffDate) {
+  const ageMs = new Date(cutoffDate) - new Date(matchDate);
+  const ageDays = Math.max(0, ageMs / 86400000);
+  return Math.pow(0.5, ageDays / HALF_LIFE_DAYS);
+}
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
+// Fetch finished matches + their stats for the training window.
+async function loadTrainingData(db, trainStart, trainEnd, leagueIds) {
+  const m = await db.query(
+    `SELECT match_id, date, league_id, league_name, home_team, away_team,
+            home_team_norm, away_team_norm, home_score, away_score
+     FROM predictions.matches
+     WHERE date >= $1 AND date <= $2 AND status = 'MatchEnded'
+       AND league_id = ANY($3)
+       AND home_score IS NOT NULL AND away_score IS NOT NULL
+     ORDER BY date`,
+    [trainStart, trainEnd, leagueIds]
+  );
+  const ids = m.rows.map((r) => r.match_id);
+  const stats = {};
+  if (ids.length) {
+    const s = await db.query(
+      `SELECT match_id, stat_code, home_value, away_value
+       FROM predictions.match_stats WHERE match_id = ANY($1)`,
+      [ids]
+    );
+    for (const row of s.rows) {
+      (stats[row.match_id] = stats[row.match_id] || {})[row.stat_code] = {
+        home: Number(row.home_value),
+        away: Number(row.away_value),
+      };
+    }
+  }
+  return { matches: m.rows, stats };
+}
+
+async function computeRatings(db, { trainStart, trainEnd, leagueIds, cutoffDate }) {
+  const cutoff = cutoffDate || trainEnd;
+  const { matches, stats } = await loadTrainingData(db, trainStart, trainEnd, leagueIds);
+
+  // ---- league averages + per-team accumulators ----
+  const leagues = {}; // leagueId -> { name, wSum, gh, ga, corners, cards, penGoals, goals }
+  const teams = {}; // leagueId|teamNorm -> acc
+  const key = (leagueId, norm) => `${leagueId}|${norm}`;
+
+  function teamAcc(leagueId, leagueName, norm, name) {
+    const k = key(leagueId, norm);
+    if (!teams[k]) {
+      teams[k] = {
+        leagueId, leagueName, norm, name,
+        w: 0, wStats: 0,
+        wHome: 0, wAway: 0,
+        gfHome: 0, gaHome: 0, gfAway: 0, gaAway: 0,
+        cornersFor: 0, cornersAgainst: 0,
+        cardsFor: 0, cardsAgainst: 0,
+        pens: 0, reds: 0,
+        games: 0,
+      };
+    }
+    return teams[k];
+  }
+
+  for (const m of matches) {
+    const w = weightFor(m.date, cutoff);
+    const L = (leagues[m.league_id] = leagues[m.league_id] || {
+      name: m.league_name, wSum: 0, wStats: 0, gh: 0, ga: 0, corners: 0, cards: 0, penGoals: 0, goals: 0, goalsStats: 0, pens: 0, reds: 0, count: 0,
+    });
+    L.wSum += w; L.gh += w * m.home_score; L.ga += w * m.away_score;
+    L.goals += w * (m.home_score + m.away_score); L.count += 1;
+
+    const st = stats[m.match_id] || {};
+    const num = (code, side) => {
+      const v = st[code] && st[code][side];
+      return Number.isFinite(v) ? v : null;
+    };
+    const cH = num('STAT_TYPE_CORNER_KICKS', 'home');
+    const cA = num('STAT_TYPE_CORNER_KICKS', 'away');
+    const yH = num('STAT_TYPE_YELLOW_CARDS', 'home');
+    const yA = num('STAT_TYPE_YELLOW_CARDS', 'away');
+    const rH = num('STAT_TYPE_RED_CARDS', 'home');
+    const rA = num('STAT_TYPE_RED_CARDS', 'away');
+    const pH = num('STAT_TYPE_PENALTY', 'home');
+    const pA = num('STAT_TYPE_PENALTY', 'away');
+    if (cH !== null && cA !== null) {
+      L.wStats += w; L.corners += w * (cH + cA);
+      L.goalsStats += w * (m.home_score + m.away_score);
+    }
+    if (yH !== null && yA !== null && rH !== null && rA !== null) { L.cards += w * (yH + yA + rH + rA); L.reds += w * (rH + rA); }
+    if (pH !== null && pA !== null) { L.penGoals += w * (pH + pA); L.pens += w * (pH + pA); }
+
+    const home = teamAcc(m.league_id, m.league_name, m.home_team_norm, m.home_team);
+    const away = teamAcc(m.league_id, m.league_name, m.away_team_norm, m.away_team);
+    home.w += w; home.wHome += w; home.gfHome += w * m.home_score; home.gaHome += w * m.away_score; home.games += 1;
+    away.w += w; away.wAway += w; away.gfAway += w * m.away_score; away.gaAway += w * m.home_score; away.games += 1;
+    if (cH !== null && cA !== null) {
+      home.wStats += w; away.wStats += w;
+      home.cornersFor += w * cH; home.cornersAgainst += w * cA; away.cornersFor += w * cA; away.cornersAgainst += w * cH;
+    }
+    if (yH !== null && yA !== null && rH !== null && rA !== null) {
+      home.cardsFor += w * (yH + rH); home.cardsAgainst += w * (yA + rA);
+      away.cardsFor += w * (yA + rA); away.cardsAgainst += w * (yH + rH);
+    }
+    if (pH !== null && pA !== null) { home.pens += w * pH; away.pens += w * pA; }
+    if (rH !== null && rA !== null) { home.reds += w * rH; away.reds += w * rA; }
+  }
+
+  // ---- write league averages ----
+  const leagueAvgs = {};
+  for (const [leagueId, L] of Object.entries(leagues)) {
+    const avgGh = L.wSum ? L.gh / L.wSum : 0;
+    const avgGa = L.wSum ? L.ga / L.wSum : 0;
+    const avgCorners = L.wStats ? L.corners / L.wStats : 0;
+    const avgCards = L.wStats ? L.cards / L.wStats : 0;
+    const avgPens = L.wStats ? L.pens / L.wStats : null;
+    const avgReds = L.wStats ? L.reds / L.wStats : null;
+    const penShare = L.goalsStats > 0 ? L.penGoals / L.goalsStats : null;
+    leagueAvgs[leagueId] = { leagueId, leagueName: L.name, avgGh, avgGa, avgCorners, avgCards, avgPens, avgReds, penShare, count: L.count };
+    await db.query(
+      `INSERT INTO predictions.league_averages
+         (league_id, league_name, avg_goals_home, avg_goals_away, avg_corners, avg_cards, avg_pens, avg_reds, penalty_share, matches_count, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10, now())
+       ON CONFLICT (league_id) DO UPDATE SET league_name=EXCLUDED.league_name,
+         avg_goals_home=EXCLUDED.avg_goals_home, avg_goals_away=EXCLUDED.avg_goals_away,
+         avg_corners=EXCLUDED.avg_corners, avg_cards=EXCLUDED.avg_cards,
+         avg_pens=EXCLUDED.avg_pens, avg_reds=EXCLUDED.avg_reds,
+         penalty_share=EXCLUDED.penalty_share, matches_count=EXCLUDED.matches_count, updated_at=now()`,
+      [leagueId, L.name, avgGh, avgGa, avgCorners, avgCards, avgPens, avgReds, penShare, L.count]
+    );
+  }
+
+  // ---- write team ratings ----
+  let rated = 0;
+  for (const t of Object.values(teams)) {
+    const L = leagueAvgs[t.leagueId];
+    if (!L || !L.avgGh || !L.avgGa) continue;
+    const shrink = (raw, prior, wSum) => (raw * wSum + prior * SHRINK_K) / (wSum + SHRINK_K);
+    const atkH = clamp(shrink(t.wHome ? t.gfHome / t.wHome / L.avgGh : 1, 1, t.wHome), 0.25, 2.5);
+    const atkA = clamp(shrink(t.wAway ? t.gfAway / t.wAway / L.avgGa : 1, 1, t.wAway), 0.25, 2.5);
+    const defH = clamp(shrink(t.wHome ? t.gaHome / t.wHome / L.avgGh : 1, 1, t.wHome), 0.25, 2.5);
+    const defA = clamp(shrink(t.wAway ? t.gaAway / t.wAway / L.avgGa : 1, 1, t.wAway), 0.25, 2.5);
+    const cornersFor = shrink(t.wStats ? (t.cornersFor / t.wStats) : L.avgCorners / 2, L.avgCorners / 2, t.wStats);
+    const cornersAgainst = shrink(t.wStats ? (t.cornersAgainst / t.wStats) : L.avgCorners / 2, L.avgCorners / 2, t.wStats);
+    const cardsFor = shrink(t.wStats ? (t.cardsFor / t.wStats) : L.avgCards / 2, L.avgCards / 2, t.wStats);
+    const cardsAgainst = shrink(t.wStats ? (t.cardsAgainst / t.wStats) : L.avgCards / 2, L.avgCards / 2, t.wStats);
+    const penRate = shrink(t.wStats ? (t.pens / t.wStats) : 0, 0, t.wStats);
+    const redRate = shrink(t.wStats ? (t.reds / t.wStats) : 0, 0, t.wStats);
+    await db.query(
+      `INSERT INTO predictions.team_ratings
+         (team_norm, team_name, league_id, league_name, attack_home, attack_away,
+          defence_home, defence_away, corners_for, corners_against, cards_for,
+          cards_against, penalty_rate, red_rate, matches_played, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15, now())
+       ON CONFLICT (team_norm, league_id) DO UPDATE SET team_name=EXCLUDED.team_name,
+         league_name=EXCLUDED.league_name, attack_home=EXCLUDED.attack_home,
+         attack_away=EXCLUDED.attack_away, defence_home=EXCLUDED.defence_home,
+         defence_away=EXCLUDED.defence_away, corners_for=EXCLUDED.corners_for,
+         corners_against=EXCLUDED.corners_against, cards_for=EXCLUDED.cards_for,
+         cards_against=EXCLUDED.cards_against, penalty_rate=EXCLUDED.penalty_rate,
+         red_rate=EXCLUDED.red_rate, matches_played=EXCLUDED.matches_played, updated_at=now()`,
+      [t.norm, t.name, t.leagueId, t.leagueName, atkH, atkA, defH, defA,
+       cornersFor, cornersAgainst, cardsFor, cardsAgainst, penRate, redRate, t.games]
+    );
+    rated += 1;
+  }
+  return { leagueAvgs, teamsRated: rated, matchesUsed: matches.length };
+}
+
+module.exports = { computeRatings, weightFor };
